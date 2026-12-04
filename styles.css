@@ -355,6 +355,20 @@ body[data-view="pay"] #histPanel, body[data-view="history"] #payPanel { display:
   animation: stamp .5s cubic-bezier(.2, 1.5, .4, 1) .15s both; pointer-events: none;
 }
 @keyframes stamp { from { transform: rotate(-14deg) scale(2.6); opacity: 0; } }
+/* instant submit: the slip while the entry is still on its way */
+.slip-st { display: inline-flex; align-items: center; gap: 7px; color: var(--pencil); }
+.slip-st.err { color: var(--red); }
+.slip-wait { margin: 12px 0 0; padding: 8px 10px; border-left: 4px solid var(--amber); background: #fff7e8; color: #6b4a12; font-size: 13px; line-height: 1.45; }
+.slip-wait.err { border-left-color: var(--red); background: #fbe3df; color: var(--red); overflow-wrap: anywhere; }
+.dots { width: 14px; height: 14px; flex: none; display: inline-block; border: 2.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: dots-spin .8s linear infinite; }
+@keyframes dots-spin { to { transform: rotate(360deg); } }
+.refill { width: 100%; margin-top: 10px; }
+.outbox {
+  position: fixed; left: 50%; bottom: max(70px, calc(env(safe-area-inset-bottom) + 52px)); z-index: 90; transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 8px; max-width: calc(100% - 28px); padding: 8px 14px; border: 2px solid var(--ink); border-radius: 999px;
+  background: var(--plate); color: var(--ink); font: 700 14px var(--display); letter-spacing: .5px; box-shadow: 0 8px 22px rgba(0, 0, 0, .35); cursor: default;
+}
+.outbox.bad { background: #fbe3df; color: var(--red); border-color: var(--red); cursor: pointer; }
 
 .lb { flex-direction: column; align-items: stretch; justify-content: flex-start; padding: 0; background: rgba(6, 7, 22, .95); }
 .lb-top { display: flex; align-items: center; gap: 12px; padding: max(10px, env(safe-area-inset-top)) 10px 10px 16px; color: #fff; font-weight: 600; }

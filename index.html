@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700;800&family=Caveat:wght@600&display=swap" media="print" onload="this.media='all'">
-  <link rel="stylesheet" href="styles.css?v=19">
+  <link rel="stylesheet" href="styles.css?v=20">
 </head>
 <body data-view="pay">
 
@@ -211,6 +211,7 @@
       <button class="btn btn-light" type="button" data-close>Close</button>
       <button class="btn btn-amber" type="button" id="retryBtn">Try again</button>
     </div>
+    <button class="btn btn-light refill" type="button" id="refillBtn" hidden>Fill the form again</button>
   </div>
 </div>
 
@@ -250,12 +251,13 @@
   </form>
 </div>
 
+<button class="outbox" id="outbox" type="button" hidden></button>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="config.js?v=2"></script>
 <script>
   if (!String((window.CPA_CONFIG || {}).APPS_SCRIPT_URL || '').trim()) document.write('<script src="mock-api.js?v=4"><\/script>');
 </script>
-<script src="app.js?v=25"></script>
+<script src="app.js?v=26"></script>
 </body>
 </html>

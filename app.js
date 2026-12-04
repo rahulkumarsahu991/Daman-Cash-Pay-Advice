@@ -95,9 +95,11 @@
         try { text = await postText(body, ms, keepalive); } catch (e) { lastErr = e; }
       }
       if (text == null) {
-        throw new Error(lastErr && lastErr.name === 'AbortError'
+        const err = new Error(lastErr && lastErr.name === 'AbortError'
           ? 'Server is taking too long — please try again'
           : 'No internet connection — please check and try again');
+        err.net = true; // nothing (or no answer) reached the server → safe to send again
+        throw err;
       }
       try { res = JSON.parse(text); } catch (e) {
         throw new Error('Invalid reply from server — check the Apps Script deployment (Who has access: Anyone)');
@@ -978,14 +980,16 @@
   const UPLOADING = 'Uploading receipt to Google Drive';
 
   async function submit() {
-    if (S.busy) return;
+    if (S.busy || Date.now() - (S.lastFast || 0) < 1500) return; // (a double tap never sends an empty form)
     if (S.photoBusy) { toast('Photo is still being prepared — one moment'); return; }
     const v = readForm();
     if (!validate(v)) return;
+    const photo = S.photo;
+    // the receipt is going up (or is up) already → the slip shows at once and the entry saves in the background
+    if (!DEMO && photo.stage) { submitFast(v, photo); return; }
     S.clientId = S.clientId || uid(); // same id on "Try again", so the server never saves it twice
     S.busy = true;
     $('#submitBtn').disabled = true;
-    const photo = S.photo;
     showSaving(true, photo.stageId ? 'Receipt already uploaded ✓ — saving entry' : UPLOADING);
     try {
       // the photo is normally already in Drive by now (uploaded while the form was filled)
@@ -1009,20 +1013,237 @@
       }
       photo.used = true;
       showSaving(false);
+      if (r.queued) fileReceipts();
       onSaved(r.row);
     } catch (err) {
       showSaving(false);
       if (err.code === 'AUTH') { showPin(submit); return; }
-      $('#errMsg').textContent = err.message;
-      openPopup($('#errOv'));
+      showError(err.message, submit);
     } finally {
       S.busy = false;
       $('#submitBtn').disabled = false;
     }
   }
-  $('#retryBtn').addEventListener('click', () => { closePopup(); setTimeout(submit, 250); });
+
+  /** The "Not saved" popup. retry = what "Try again" does; refill = "Fill the form again" (background entries). */
+  let errRetry = null, errRefill = null;
+  function showError(msg, retry, refill) {
+    $('#errMsg').textContent = msg;
+    errRetry = retry || null;
+    errRefill = refill || null;
+    $('#retryBtn').hidden = !retry;
+    $('#refillBtn').hidden = !refill;
+    if (stack.indexOf($('#errOv')) < 0) openPopup($('#errOv'));
+  }
+  $('#retryBtn').addEventListener('click', () => { const f = errRetry; closePopup(); if (f) setTimeout(f, 250); });
+  $('#refillBtn').addEventListener('click', () => { const f = errRefill; if (f) f(); });
+
+  /** The saved photo is moved into the driver's folder in Drive by a separate request (keeps Submit fast). */
+  function fileReceipts() {
+    api('fileReceipts', {}, { keepalive: true, timeout: 120000 }).catch(() => { /* the server retries later by itself */ });
+  }
+
+  /* ----- instant submit: the slip shows at once, the entry is saved in the background -----
+   * Unsent entries are kept on this device (localStorage "outbox") and sent again after a refresh;
+   * the same clientId every time, so the server never saves one twice. */
+  const OUTBOX = 'cpa_outbox_v1';
+  const jobs = [];
+  let slipJob = null;
+  const wait = ms => new Promise(res => setTimeout(res, ms));
+  const fileOf = j => j.file || (j.photo && j.photo.data ? { name: j.photo.name, type: j.photo.type, data: j.photo.data } : null);
+
+  function saveOutbox() {
+    if (!jobs.length) store.del(OUTBOX);
+    else {
+      // the photo itself only while it is not in Drive yet
+      const list = jobs.map(j => ({ clientId: j.clientId, data: j.data, stageId: j.stageId || null, t: j.t, file: j.stageId ? null : fileOf(j) }));
+      try { localStorage.setItem(OUTBOX, JSON.stringify(list)); }
+      catch (e) { store.set(OUTBOX, list.map(x => Object.assign({}, x, { file: null }))); } // too big → the text at least
+    }
+    renderJobs();
+  }
+
+  function submitFast(v, photo) {
+    const job = { clientId: S.clientId || uid(), data: v, photo: photo, stageId: photo.stageId || null, t: Date.now() };
+    S.clientId = null;
+    S.lastFast = Date.now();
+    photo.used = true; // its uploaded file now belongs to this entry (never thrown away as "an older photo")
+    jobs.push(job);
+    saveOutbox();
+    resetForm();
+    slipJob = job;
+    renderSlip(job);
+    openPopup($('#okOv'));
+    runJob(job);
+  }
+
+  async function runJob(job, quiet) {
+    if (job.running) return;
+    job.running = true;
+    job.err = '';
+    renderJobs();
+    if (slipJob === job) renderSlip(job);
+    try {
+      // the photo upload may still be on its way
+      if (!job.stageId && job.photo && job.photo.stage) {
+        job.stageId = (await job.photo.stage) || null;
+        if (job.stageId) saveOutbox();
+      }
+      let r = null;
+      for (let attempt = 0; !r; attempt++) {
+        const file = job.stageId ? null : fileOf(job);
+        if (!job.stageId && !file) {
+          const e = new Error('The receipt photo of this entry was lost — tap “Fill the form again” and attach the photo again.');
+          e.code = 'NOPHOTO';
+          throw e;
+        }
+        try {
+          r = await api('submit', Object.assign({ clientId: job.clientId, data: job.data }, job.stageId ? { stageId: job.stageId } : { file: file }));
+        } catch (err) {
+          if (err.code === 'STAGE' && job.stageId) { job.stageId = null; if (job.photo) job.photo.stage = null; continue; } // send the photo itself
+          if (err.net && attempt < 3) { await wait(2000 * (attempt + 1)); continue; }
+          throw err;
+        }
+      }
+      const i = jobs.indexOf(job);
+      if (i >= 0) jobs.splice(i, 1);
+      job.row = r.row;
+      job.file = null;
+      saveOutbox();
+      if (r.queued) fileReceipts();
+      recordSaved(r.row);
+      if (slipJob === job && stack.indexOf($('#okOv')) >= 0) renderSlip(job); // the open slip gets its number + PAID stamp
+      else toast('✓ Saved · No. ' + r.row.adviceNo + ' · ' + inr(r.row.amount) + ' · ' + r.row.name);
+    } catch (err) {
+      job.running = false;
+      job.err = err.message || 'Not saved';
+      job.errCode = err.code || '';
+      if (err.code === 'AUTH') job.err = 'Login expired — enter the PIN';
+      if (slipJob === job) renderSlip(job);
+      if (err.code === 'AUTH') showPin(retryJobs);
+      else if (!quiet || stack.indexOf($('#okOv')) >= 0) jobError(job);
+    } finally {
+      job.running = false;
+      renderJobs();
+    }
+  }
+
+  function jobError(job) {
+    const d = job.data;
+    showError('Entry of ' + d.name + ' · ' + inr(d.amount) + ' is NOT saved yet: ' + job.err,
+      job.errCode === 'NOPHOTO' ? null : () => runJob(job), () => refillJob(job));
+  }
+
+  /** Every unsent entry again (after the PIN, back online, back to this tab, page opened again). */
+  async function retryJobs() {
+    for (const j of jobs.slice()) {
+      if (!j.running && !j.row && j.errCode !== 'NOPHOTO') await runJob(j, true);
+    }
+  }
+
+  /** "Fill the form again": the entry goes back into the form (to correct it / attach the photo again). */
+  function refillJob(job) {
+    if (F.name.value.trim() || F.amount.value.trim() || S.photo) {
+      toast('Submit or clear the entry in the form first', true);
+      return;
+    }
+    const i = jobs.indexOf(job);
+    if (i >= 0) jobs.splice(i, 1);
+    saveOutbox();
+    closePopup();
+    if (stack.indexOf($('#okOv')) >= 0) closePopup();
+    const d = job.data;
+    ['vehicle', 'driverId', 'name', 'mobile', 'remark', 'by'].forEach(k => { F[k].value = d[k] || ''; setErr(k, ''); });
+    F.amount.value = d.amount || '';
+    setPayDate(d.date && d.date <= today() ? d.date : '');
+    S.clientId = job.clientId; // still the same entry: never saved twice
+    S.lastFast = 0;
+    if (job.photo && job.photo.data) {
+      job.photo.used = false;
+      job.photo.url = job.photo.thumb || null; // the old preview link was released
+      S.photo = job.photo;
+      if (!S.photo.stage && !S.photo.stageId) startStage(S.photo);
+      renderPhoto();
+    }
+    setView('pay');
+    window.scrollTo(0, 0);
+    if (F.vehicle.value) lookupVehicle(true);
+  }
+
+  /** Small bar at the bottom while entries are saving / not saved. */
+  function renderJobs() {
+    const el = $('#outbox');
+    if (!el) return;
+    const failed = jobs.filter(j => j.err && !j.running);
+    const busy = jobs.length - failed.length;
+    el.hidden = !jobs.length;
+    el.classList.toggle('bad', !!failed.length);
+    el.innerHTML = failed.length
+      ? '⚠ ' + failed.length + (failed.length > 1 ? ' entries' : ' entry') + ' NOT saved · tap'
+      : '<span class="dots"></span>Saving ' + busy + (busy > 1 ? ' entries' : ' entry') + '…';
+  }
+  $('#outbox').addEventListener('click', () => {
+    const j = jobs.find(x => x.err && !x.running);
+    if (j) jobError(j);
+  });
+  // closing the page while an entry is still on its way → the browser asks first
+  window.addEventListener('beforeunload', e => {
+    if (!jobs.length) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+  window.addEventListener('online', () => { if (jobs.length) retryJobs(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && jobs.some(j => j.err)) retryJobs(); });
+
+  /** Entries left unsent last time (page closed / no internet) → send them now. */
+  function resumeOutbox() {
+    const list = store.get(OUTBOX);
+    if (!Array.isArray(list) || !list.length) return;
+    list.forEach(x => {
+      if (x && x.clientId && x.data) jobs.push({ clientId: x.clientId, data: x.data, stageId: x.stageId || null, file: x.file || null, t: x.t || Date.now() });
+    });
+    renderJobs();
+    if (!jobs.length) return;
+    if (!DEMO && S.needPin && !tokenAlive()) pinRetry = retryJobs; // after the PIN
+    else retryJobs();
+  }
+
+  /** The PAID slip; while saving: no number / stamp yet. */
+  function renderSlip(job) {
+    const row = job.row || job.data;
+    const st = job.row ? 'ok' : job.err && !job.running ? 'err' : 'wait';
+    $('#okBody').innerHTML =
+      (st === 'ok' ? '<span class="stamp">Paid</span>' : '') +
+      '<h3>Cash Pay Advice</h3>' +
+      '<div class="no">' + (st === 'ok' ? 'No. ' + esc(row.adviceNo)
+        : st === 'err' ? '<span class="slip-st err">⚠ Not saved yet</span>'
+        : '<span class="slip-st"><span class="dots"></span>Saving…</span>') + '</div>' +
+      '<div class="amount">' + inr(row.amount) + '</div>' +
+      '<dl>' +
+        '<dt>Driver</dt><dd>' + esc(row.name) + (row.driverId ? ' · ' + esc(row.driverId) : '') + '</dd>' +
+        (row.vehicle ? '<dt>Vehicle</dt><dd><span class="vno">' + esc(row.vehicle) + '</span></dd>' : '') +
+        '<dt>Date</dt><dd>' + esc(fmtDate(row.date)) + (row.date && row.date < today() ? '<span class="bk">Back date</span>' : '') + '</dd>' +
+        '<dt>Paid by</dt><dd>' + esc(row.by) + '</dd>' +
+      '</dl>' +
+      // where the receipt photo went in Google Drive (and why, if not the chosen folder)
+      (st === 'ok' && row.savedIn ? '<p class="slip-drive' + (row.driveNote ? ' warn' : '') + '">' +
+        (row.driveNote ? '⚠ ' + esc(row.driveNote) + '<br>' : '') +
+        'Receipt saved in Drive: <b>' + esc(row.savedIn) + '</b></p>' : '') +
+      (st === 'wait' ? '<p class="slip-wait">You can start the next entry — this one finishes saving by itself.</p>' : '') +
+      (st === 'err' ? '<p class="slip-wait err">' + esc(job.err) + '</p>' : '') +
+      '<button type="button" class="press" data-close>OK · Next Entry</button>';
+  }
 
   function onSaved(row) {
+    recordSaved(row);
+    resetForm();
+    slipJob = { row: row };
+    renderSlip(slipJob);
+    openPopup($('#okOv'));
+  }
+
+  /** A saved entry → the lists on this device (no extra server call). */
+  function recordSaved(row) {
     // keep the lists on this device up to date without asking the server again
     S.recent.unshift(row);
     S.recent = S.recent.slice(0, 30);
@@ -1038,8 +1259,10 @@
     saveBoot();
     if (!S.hist) renderRecent();
     else if (S.hist.selected === row.driverId) runHistory(S.hist.opts, true);
+  }
 
-    // clear the form for the next entry (keep "Uploaded By")
+  /** Clears the form for the next entry (keeps "Uploaded By"). */
+  function resetForm() {
     const by = F.by.value;
     form.reset();
     F.by.value = by;
@@ -1052,25 +1275,6 @@
     renderPending();
     clearPhoto();
     S.clientId = null;
-
-    // the saved voucher gets a red PAID stamp
-    $('#okBody').innerHTML =
-      '<span class="stamp">Paid</span>' +
-      '<h3>Cash Pay Advice</h3>' +
-      '<div class="no">No. ' + esc(row.adviceNo) + '</div>' +
-      '<div class="amount">' + inr(row.amount) + '</div>' +
-      '<dl>' +
-        '<dt>Driver</dt><dd>' + esc(row.name) + (row.driverId ? ' · ' + esc(row.driverId) : '') + '</dd>' +
-        (row.vehicle ? '<dt>Vehicle</dt><dd><span class="vno">' + esc(row.vehicle) + '</span></dd>' : '') +
-        '<dt>Date</dt><dd>' + esc(fmtDate(row.date)) + (row.date && row.date < today() ? '<span class="bk">Back date</span>' : '') + '</dd>' +
-        '<dt>Paid by</dt><dd>' + esc(row.by) + '</dd>' +
-      '</dl>' +
-      // where the receipt photo went in Google Drive (and why, if not the chosen folder)
-      (row.savedIn ? '<p class="slip-drive' + (row.driveNote ? ' warn' : '') + '">' +
-        (row.driveNote ? '⚠ ' + esc(row.driveNote) + '<br>' : '') +
-        'Receipt saved in Drive: <b>' + esc(row.savedIn) + '</b></p>' : '') +
-      '<button type="button" class="press" data-close>OK · Next Entry</button>';
-    openPopup($('#okOv'));
   }
 
   /* =====================================================================
@@ -1496,6 +1700,7 @@
     // PIN needed and no valid login on this device → ask right away instead of after a server round trip
     if (!DEMO && S.needPin && !tokenAlive()) showPin();
     else loadBoot();
+    resumeOutbox(); // entries not sent last time
 
     // link straight to a driver's history: index.html?driver=DRV101
     let deep = '';
